@@ -4,3 +4,45 @@ import {readFileSync} from 'node:fs';
 for(const width of [390,1440])test('multiple videos import, reorder, restore and merge at '+width,async({page})=>{test.setTimeout(180000);await page.setViewportSize({width,height:900});await page.addInitScript(()=>localStorage.setItem('fa-guide','off'));await page.goto('/');await page.locator('main').waitFor();const state=emptyState();state.matches.push({id:'merge',teamId:'',revisionId:'',eventPhases:standardEvents(),opponent:'複数動画',date:'2026-11-15',score:'',format:11,videoName:'',studio:[{id:'p',name:'結合テスト',updatedAt:'2026-11-15',clips:[]}]});await page.evaluate(data=>new Promise<void>(resolve=>{const r=indexedDB.open('football-analyzer-v1');r.onsuccess=()=>{const db=r.result,tx=db.transaction('snapshots','readwrite');tx.objectStore('snapshots').put({id:'main',data});tx.oncomplete=()=>{db.close();resolve();};};}),state);await page.goto('/editor/merge');const input=page.getByLabel('動画を追加',{exact:true});await expect(input).toHaveAttribute('multiple','');const buffer=readFileSync('tests/fixtures/highlight.webm');await input.setInputFiles([{name:'first.webm',mimeType:'video/webm',buffer},{name:'broken.mp4',mimeType:'video/mp4',buffer:Buffer.from('broken')},{name:'second.webm',mimeType:'video/webm',buffer}]);await expect(page.locator('.highlight-timeline>button')).toHaveCount(2);await expect(page.locator('.highlight-video-import [role=alert]')).toContainText('broken.mp4');const order=page.locator('.highlight-merge-order');await expect(order.locator('li').first()).toContainText('first.webm');await order.getByLabel('2番目を前へ',{exact:true}).click();await expect(order.locator('li').first()).toContainText('second.webm');await page.getByLabel('終了（元映像の秒）',{exact:true}).fill('1');await page.getByRole('button',{name:'元に戻す',exact:true}).click();await page.getByRole('button',{name:'元に戻す',exact:true}).click();await expect(order.locator('li').first()).toContainText('first.webm');await page.getByRole('button',{name:'やり直す',exact:true}).click();await expect(order.locator('li').first()).toContainText('second.webm');await page.getByLabel('終了（元映像の秒）',{exact:true}).fill('1');await page.getByRole('button',{name:'保存',exact:true}).click();await expect(page.locator('.save-status')).toContainText('端末に保存済み');await expect(page.locator('.retained-media-status')).not.toContainText('端末に保存中');await expect(page.locator('.retained-media-status')).toContainText('second.webm');await page.reload();await expect(order.locator('li')).toHaveCount(2);await expect(order.locator('li').first()).toContainText('second.webm');await expect(page.getByRole('button',{name:'全クリップを再生',exact:true})).toBeEnabled({timeout:15000});await page.getByRole('button',{name:'全クリップを再生',exact:true}).click();await expect(page.locator('.highlight-timeline>.active')).toContainText('first.webm',{timeout:10000});await expect(page.getByRole('button',{name:'クリップを再生',exact:true})).toBeVisible({timeout:10000});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
  if(width===1440){await page.getByRole('button',{name:'演出付きMP4を書き出す',exact:true}).click();await expect(page.getByRole('link',{name:'MP4を保存',exact:true})).toBeVisible({timeout:120000});const saved=await page.evaluate(()=>new Promise<any>(resolve=>{const r=indexedDB.open('football-analyzer-v1');r.onsuccess=()=>{const db=r.result,q=db.transaction('snapshots').objectStore('snapshots').get('main');q.onsuccess=()=>{resolve(q.result.data.matches[0].studio[0]);db.close();};};}));expect(new Set(saved.clips.map((c:any)=>c.sourceId)).size).toBe(2);const length=saved.clips.reduce((sum:number,c:any)=>sum+(c.end-c.start)/c.speed,0);await expect.poll(()=>page.locator('.highlight-output video').evaluate((v:HTMLVideoElement)=>v.duration)).toBeCloseTo(length,1);}
 });
+
+test('timed zoom cuts preserve the selected source duration in the exported MP4',async({page})=>{
+ test.setTimeout(180000);
+ await page.addInitScript(()=>{
+  localStorage.setItem('fa-guide','off');
+  localStorage.setItem('fa-team','');
+ });
+ await page.goto('/');
+ await page.locator('main').waitFor();
+ const duration=2;
+ const state=emptyState();
+ state.matches.push({
+  id:'zoom-duration',teamId:'',revisionId:'',eventPhases:standardEvents(),
+  opponent:'書き出し尺',date:'2026-11-15',score:'',format:11,videoName:'highlight.webm',
+  studio:[{id:'project',name:'ズームの尺',updatedAt:'2026-11-15',clips:[{
+   id:'clip',tagId:'',sourceId:'zoom-duration',start:0,end:duration,speed:1,freeze:0,
+   subtitle:'',zoom:1,cx:.5,cy:.5,overlays:[],
+   effects:Array.from({length:6},(_,i)=>({
+    id:'zoom-'+i,start:(2*i+1)*.07,end:(2*i+2)*.07,zoom:2,cx:.5,cy:.5,keys:[],
+   })),
+  }]}],
+ });
+ await page.evaluate(data=>new Promise<void>((resolve,reject)=>{
+  const request=indexedDB.open('football-analyzer-v1');
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const transaction=db.transaction('snapshots','readwrite');
+   transaction.objectStore('snapshots').put({id:'main',data});
+   transaction.oncomplete=()=>{db.close();resolve()};
+   transaction.onerror=()=>{db.close();reject(transaction.error)};
+  };
+ }),state);
+ await page.goto('/editor/zoom-duration');
+ await page.getByLabel('このクリップの元動画を選択',{exact:true}).setInputFiles('tests/fixtures/highlight.webm');
+ await page.getByRole('button',{name:'演出付きMP4を書き出す',exact:true}).click();
+ await expect(page.getByRole('link',{name:'MP4を保存',exact:true})).toBeVisible({timeout:120000});
+ const result=page.locator('.highlight-output video');
+ await expect.poll(()=>result.evaluate((video:HTMLVideoElement)=>video.readyState)).toBeGreaterThanOrEqual(2);
+ const exportedDuration=await result.evaluate((video:HTMLVideoElement)=>video.duration);
+ expect(Math.abs(exportedDuration-duration)).toBeLessThanOrEqual(1/24);
+});
