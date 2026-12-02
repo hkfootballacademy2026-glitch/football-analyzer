@@ -103,3 +103,107 @@ for(const selectedEnd of [5.5,12.5])test('MP4 export ends with the last video fr
  });
  expect(distinctFrames).toBe(true);
 });
+
+test('paused-frame explanations preserve the freeze, drawing and telop in MP4',async({page})=>{
+ test.setTimeout(180000);
+ await page.addInitScript(()=>{
+  localStorage.setItem('fa-guide','off');
+  localStorage.setItem('fa-team','');
+ });
+ await page.goto('/');
+ await page.locator('main').waitFor();
+ const state=emptyState();
+ state.matches.push({
+  id:'freeze-explanation',teamId:'',revisionId:'',eventPhases:standardEvents(),
+  opponent:'静止解説',date:'2026-11-15',score:'',format:11,videoName:'',
+  studio:[{id:'project',name:'静止解説',updatedAt:'2026-11-15',clips:[{
+   id:'clip',sourceId:'freeze-explanation',tagId:'',start:0,end:1.4,speed:1,freeze:0,
+   subtitle:'',zoom:1,cx:.5,cy:.5,overlays:[],
+  }]}],
+ });
+ await page.evaluate(data=>new Promise<void>((resolve,reject)=>{
+  const request=indexedDB.open('football-analyzer-v1');
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const transaction=db.transaction('snapshots','readwrite');
+   transaction.objectStore('snapshots').put({id:'main',data});
+   transaction.oncomplete=()=>{db.close();resolve()};
+   transaction.onerror=()=>{db.close();reject(transaction.error)};
+  };
+ }),state);
+ await page.goto('/editor/freeze-explanation');
+ await page.getByLabel('このクリップの元動画を選択',{exact:true}).setInputFiles('tests/fixtures/video-with-audio-tail.mp4');
+ const preview=page.locator('.highlight-decoder');
+ const explain=page.getByRole('button',{name:'この場面を止めて解説',exact:true});
+ await expect(explain).toBeEnabled();
+ await page.getByRole('button',{name:'クリップを再生',exact:true}).click();
+ await expect.poll(()=>preview.evaluate((video:HTMLVideoElement)=>video.currentTime)).toBeGreaterThan(.25);
+ await page.getByRole('button',{name:'停止',exact:true}).click();
+ const pausedAt=await preview.evaluate((video:HTMLVideoElement)=>video.currentTime);
+ await explain.click();
+ await expect(page.locator('.highlight-timeline>button')).toHaveCount(3);
+ await expect(page.locator('.highlight-timeline>.active')).toContainText('2.0秒');
+ await expect.poll(()=>preview.evaluate((video:HTMLVideoElement)=>video.paused)).toBe(true);
+ expect(await preview.evaluate((video:HTMLVideoElement)=>video.currentTime)).toBeCloseTo(pausedAt,1);
+
+ // Opening the explanation for the same frame again keeps a single freeze clip.
+ await explain.click();
+ await expect(page.locator('.highlight-timeline>button')).toHaveCount(3);
+ await expect(page.getByLabel('描画ツール',{exact:true})).toHaveValue('arrow');
+ const canvas=page.getByLabel('編集映像',{exact:true});
+ await canvas.scrollIntoViewIfNeeded();
+ const box=(await canvas.boundingBox())!;
+ await page.mouse.move(box.x+box.width*.35,box.y+box.height*.35);
+ await page.mouse.down();
+ await page.mouse.move(box.x+box.width*.65,box.y+box.height*.55,{steps:6});
+ await page.mouse.up();
+
+ await page.getByLabel('静止秒数',{exact:true}).fill('3');
+ await page.getByRole('button',{name:'テロップを編集',exact:true}).click();
+ await page.getByLabel('テロップ文字',{exact:true}).fill('ここでパスコースを確認');
+ await page.getByRole('button',{name:'保存',exact:true}).click();
+ await expect(page.locator('.save-status')).toContainText('端末に保存済み');
+ const savedClips=await page.evaluate(()=>new Promise<import('../src/domain').StudioClip[]>((resolve,reject)=>{
+  const request=indexedDB.open('football-analyzer-v1');
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const saved=db.transaction('snapshots').objectStore('snapshots').get('main');
+   saved.onsuccess=()=>{db.close();resolve(saved.result.data.matches[0].studio[0].clips)};
+   saved.onerror=()=>{db.close();reject(saved.error)};
+  };
+ }));
+ const freeze=savedClips.find(clip=>clip.freeze>0)!;
+ expect(freeze.freeze).toBe(3);
+ expect(freeze.overlays.some(o=>o.drawing.kind==='arrow'&&o.start===0&&o.end===3)).toBe(true);
+ expect(freeze.overlays.some(o=>o.role==='telop'&&o.drawing.text==='ここでパスコースを確認'&&o.end===3)).toBe(true);
+
+ await page.getByRole('button',{name:'演出付きMP4を書き出す',exact:true}).click();
+ await expect(page.getByRole('link',{name:'MP4を保存',exact:true})).toBeVisible({timeout:120000});
+ const result=page.locator('.highlight-output video');
+ await expect.poll(()=>result.evaluate((video:HTMLVideoElement)=>video.readyState)).toBeGreaterThanOrEqual(2);
+ expect(await result.evaluate((video:HTMLVideoElement)=>video.duration)).toBeCloseTo(4.4,1);
+ const differences=await result.evaluate(async (video:HTMLVideoElement,start:number)=>{
+  const canvas=document.createElement('canvas');
+  canvas.width=160;
+  canvas.height=90;
+  const ctx=canvas.getContext('2d')!;
+  const sample=async (time:number)=>{
+   await new Promise<void>(resolve=>{
+    video.addEventListener('seeked',()=>resolve(),{once:true});
+    video.currentTime=time;
+   });
+   ctx.drawImage(video,0,0,canvas.width,canvas.height);
+   return ctx.getImageData(0,0,canvas.width,canvas.height).data;
+  };
+  const difference=(a:Uint8ClampedArray,b:Uint8ClampedArray)=>
+   a.reduce((sum,value,i)=>sum+Math.abs(value-b[i]),0)/a.length;
+  const first=await sample(start+.4);
+  const last=await sample(start+2.4);
+  const resumed=await sample(Math.min(4.35,start+3.25));
+  return {frozen:difference(first,last),resumed:difference(last,resumed)};
+ },freeze.start);
+ expect(differences.frozen).toBeLessThan(2);
+ expect(differences.resumed).toBeGreaterThan(3);
+});

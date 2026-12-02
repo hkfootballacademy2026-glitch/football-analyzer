@@ -1589,6 +1589,18 @@
     "Inserir pausa de 2 segundos",
     "在此插入2秒定格"
   ],
+  "この場面を止めて解説": [
+    "Freeze this frame to explain",
+    "Congelar este fotograma para explicarlo",
+    "Congelar este quadro para explicar",
+    "定格此画面并解说"
+  ],
+  "テロップを編集": [
+    "Edit caption",
+    "Editar rótulo",
+    "Editar legenda",
+    "编辑字幕"
+  ],
   "静止秒数": [
     "Freeze duration",
     "Duración de pausa",
