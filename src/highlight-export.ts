@@ -80,28 +80,43 @@ export async function exportHighlight(clips:StudioClip[],files:Map<string,File>,
    }
    const crop="crop=trunc(iw/"+c.zoom+"/2)*2:trunc(ih/"+c.zoom+"/2)*2:'max(0,min(iw-ow,iw*"+c.cx+"-ow/2))':'max(0,min(ih-oh,ih*"+c.cy+"-oh/2))'";
    const freeze=c.freeze?',trim=end_frame=1':'';
+   // Moving clips may need one frame for rounding at the output frame rate.
+   const padding=c.freeze ? frames-1 : 1;
+   // Input seeking makes PTS relative to the cut; keep any delay before its first frame.
+   const videoPts=c.freeze ? 'PTS-STARTPTS' : 'PTS';
    const filter=
-    '[0:v]setpts=(PTS-STARTPTS)/'+c.speed+',fps='+outputFps+':start_time=0:eof_action=pass'+freeze+
-    ',tpad=stop_mode=clone:stop=-1,trim=end_frame='+frames+','+crop+
+    '[0:v]setpts=('+videoPts+')/'+c.speed+',fps='+outputFps+':start_time=0:eof_action=pass'+freeze+
+    ',tpad=stop_mode=clone:stop='+padding+',trim=end_frame='+frames+','+crop+
     ',scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1[base];'+
     '[base][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[out]';
    const tempo=c.speed<.5?'atempo=0.5,atempo='+c.speed/.5:'atempo='+c.speed;
    const filename='clip'+i+'.mp4';
    const args=[
     '-ss',String(c.start),'-t',String(inputDuration),'-i',source,
-    ...(animated?[]:['-loop','1']),'-framerate',String(overlayFps),'-i',animated?'overlay%05d.png':'overlay00000.png',
+    '-framerate',String(overlayFps),'-i',animated?'overlay%05d.png':'overlay00000.png',
     '-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-filter_complex_threads','1','-filter_complex',filter,
     '-map','[out]','-map',audio?'0:a:0':'2:a:0',
     '-af',audio?'atrim=duration='+sourceDuration+',aresample=async=1:first_pts=0,'+tempo+',apad':'anull',
     '-c:a','aac','-ar','48000','-ac','2',
-    '-c:v','libx264','-threads','1','-preset','ultrafast','-crf','25','-t',duration.toFixed(6),'-y',filename,
+    '-c:v','libx264','-threads','1','-preset','ultrafast','-crf','25','-t',duration.toFixed(6),'-progress','segment-progress.txt','-y',filename,
    ];
    if(await ff.exec(args,600000)!==0)throw Error('動画出力に失敗: '+log.slice(-300));
    for(let f=0;f<overlayFrames;f++)await ff.deleteFile('overlay'+String(f).padStart(5,'0')+'.png');
-   // Use the assigned frame duration as the next segment offset, independent of AAC padding.
-   concatList.push("file '"+filename+"'",'duration '+duration.toFixed(6));
+   const stats=await ff.readFile('segment-progress.txt','utf8');
+   const writtenFrames=typeof stats==='string'
+    ? Array.from(stats.matchAll(/^frame=\s*(\d+)$/gm)).at(-1)?.[1]
+    : undefined;
+   if(writtenFrames===undefined)throw Error('出力した映像の長さを確認できません');
+   const segmentFrames=Number(writtenFrames);
+   if(segmentFrames>0){
+    const segmentEnd=(segmentFrames/outputFps).toFixed(6);
+    concatList.push("file '"+filename+"'",'duration '+segmentEnd);
+    // Discard audio after an early video EOF, including when more clips follow.
+    if(segmentFrames<frames)concatList.push('outpoint '+segmentEnd);
+   }
    progress(Math.round((i+1)/(segments.length+1)*100));
   }
+  if(!concatList.length)throw Error('選択した区間に書き出せる映像がありません');
   await ff.writeFile('list.txt',concatList.join('\n'));
   if(await ff.exec(['-f','concat','-safe','0','-i','list.txt','-c','copy','-movflags','+faststart','-y','result.mp4'],60000)!==0)throw Error('結合に失敗');
   check();

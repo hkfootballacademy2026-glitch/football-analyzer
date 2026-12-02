@@ -46,3 +46,60 @@ test('timed zoom cuts preserve the selected source duration in the exported MP4'
  const exportedDuration=await result.evaluate((video:HTMLVideoElement)=>video.duration);
  expect(Math.abs(exportedDuration-duration)).toBeLessThanOrEqual(1/24);
 });
+
+for(const selectedEnd of [5.5,12.5])test('MP4 export ends with the last video frame when selecting '+selectedEnd+' seconds',async({page})=>{
+ test.setTimeout(180000);
+ await page.addInitScript(()=>{
+  localStorage.setItem('fa-guide','off');
+  localStorage.setItem('fa-team','');
+ });
+ await page.goto('/');
+ await page.locator('main').waitFor();
+ const state=emptyState();
+ state.matches.push({
+  id:'audio-tail',teamId:'',revisionId:'',eventPhases:standardEvents(),
+  opponent:'映像の終了',date:'2026-11-15',score:'',format:11,videoName:'',
+  studio:[{id:'project',name:'末尾の検証',updatedAt:'2026-11-15',clips:[]}],
+ });
+ await page.evaluate(data=>new Promise<void>((resolve,reject)=>{
+  const request=indexedDB.open('football-analyzer-v1');
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const transaction=db.transaction('snapshots','readwrite');
+   transaction.objectStore('snapshots').put({id:'main',data});
+   transaction.oncomplete=()=>{db.close();resolve()};
+   transaction.onerror=()=>{db.close();reject(transaction.error)};
+  };
+ }),state);
+ await page.goto('/editor/audio-tail');
+ // Synthetic test pattern with 1.5 seconds of video and 12.5 seconds of AAC silence.
+ await page.getByLabel('動画を追加',{exact:true}).setInputFiles('tests/fixtures/video-with-audio-tail.mp4');
+ await expect(page.locator('.highlight-merge-order summary')).toContainText('12.5秒');
+ if(selectedEnd<12.5){
+  await page.getByLabel('終了（元映像の秒）',{exact:true}).fill(String(selectedEnd));
+  await expect(page.locator('.highlight-merge-order summary')).toContainText('5.5秒');
+ }
+ await page.getByRole('button',{name:'演出付きMP4を書き出す',exact:true}).click();
+ await expect(page.getByRole('link',{name:'MP4を保存',exact:true})).toBeVisible({timeout:120000});
+ const result=page.locator('.highlight-output video');
+ await expect.poll(()=>result.evaluate((video:HTMLVideoElement)=>video.readyState)).toBeGreaterThanOrEqual(2);
+ const duration=await result.evaluate((video:HTMLVideoElement)=>video.duration);
+ expect(Math.abs(duration-1.5)).toBeLessThanOrEqual(2/24);
+ const distinctFrames=await result.evaluate(async (video:HTMLVideoElement)=>{
+  const canvas=document.createElement('canvas');
+  canvas.width=160;
+  canvas.height=90;
+  const context=canvas.getContext('2d')!;
+  const sample=async(time:number)=>{
+   await new Promise<void>(resolve=>{
+    video.addEventListener('seeked',()=>resolve(),{once:true});
+    video.currentTime=time;
+   });
+   context.drawImage(video,0,0,160,90);
+   return canvas.toDataURL();
+  };
+  return await sample(1)!==await sample(1.4);
+ });
+ expect(distinctFrames).toBe(true);
+});
